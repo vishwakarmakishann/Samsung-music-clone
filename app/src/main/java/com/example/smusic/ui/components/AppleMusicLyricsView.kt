@@ -60,27 +60,33 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.smusic.data.CachedArtwork
+import com.example.smusic.data.LyricAlignment
 import com.example.smusic.data.LyricLine
 import com.example.smusic.data.LyricsLoader
 import com.example.smusic.data.TrackLyrics
@@ -91,6 +97,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.sin
 
 @Immutable
 data class LyricsBackdropPalette(
@@ -252,13 +259,15 @@ fun AppleMusicLyricsView(
         }
     }
 
+    // Scroll anchor = newest LEAD line that has started. Which lines are *lit* is decided per row
+    // (lines overlap in duets / with background vocals, so "the one active line" does not exist).
     val activeIndex by remember(trackId, lyrics) {
         derivedStateOf {
             val data = lyrics
             if (data == null || !data.isSynced) {
                 -1
             } else {
-                LyricsLoader.findActiveLineIndex(data.lines, smoothPositionState.longValue)
+                LyricsLoader.findAnchorLineIndex(data.lines, smoothPositionState.longValue)
             }
         }
     }
@@ -298,7 +307,7 @@ fun AppleMusicLyricsView(
         val data = lyrics
         if (data != null && data.lines.isNotEmpty()) {
             val currentIdx = if (data.isSynced) {
-                LyricsLoader.findActiveLineIndex(data.lines, polledPositionState.value).coerceAtLeast(0)
+                LyricsLoader.findAnchorLineIndex(data.lines, polledPositionState.value).coerceAtLeast(0)
             } else {
                 0
             }
@@ -468,28 +477,25 @@ fun AppleMusicLyricsView(
                             top = songStartTopPaddingDp,
                             bottom = 260.dp + navBarBottom,
                         ),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(0.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
                         itemsIndexed(
                             items = lyrics.lines,
                             key = { index, item -> "${trackId ?: 0}:$index:${item.timeMs}" },
                         ) { index, line ->
-                            val isActive = lyrics.isSynced && index == activeIndex
                             val distance = if (!lyrics.isSynced || activeIndex < 0) {
                                 0
                             } else {
                                 abs(index - activeIndex)
                             }
-                            val nextLineTimeMs = lyrics.lines.getOrNull(index + 1)?.timeMs
                             LyricLineRow(
                                 line = line,
-                                nextLineTimeMs = nextLineTimeMs,
                                 isSynced = lyrics.isSynced,
-                                isActive = isActive,
-                                distanceFromActive = distance,
-                                isPlaying = isPlaying,
-                                smoothPositionState = if (isActive && (line.words.isNotEmpty() || line.isBreak)) smoothPositionState else null,
+                                isDuet = lyrics.isDuet,
+                                distanceFromAnchor = distance,
+                                hasBackgroundBelow = lyrics.lines.getOrNull(index + 1)?.isBackground == true,
+                                smoothPositionState = smoothPositionState,
                                 fontSize = lyricFontSize,
                                 lineHeight = lyricLineHeight,
                                 onClick = {
@@ -618,7 +624,7 @@ fun AppleMusicLyricsView(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Place a matching .lrc file in the same folder as this song.",
+                            text = "Place a matching .ttml (Apple word-synced) or .lrc file in the same folder as this song.",
                             fontSize = 13.5.sp,
                             lineHeight = 19.sp,
                             color = Color.White.copy(alpha = 0.62f),
@@ -631,34 +637,54 @@ fun AppleMusicLyricsView(
     }
 }
 
+/**
+ * One lyric row. Handles:
+ *  - duet alignment (second singer on the right, like a chat) via [LyricLine.alignment]
+ *  - background vocals (smaller + dimmer, tucked under their lead line)
+ *  - "lit" state derived per line from the playback clock, so overlapping lines can be lit together
+ */
 @Composable
 private fun LyricLineRow(
     line: LyricLine,
-    nextLineTimeMs: Long?,
     isSynced: Boolean,
-    isActive: Boolean,
-    distanceFromActive: Int,
-    isPlaying: Boolean,
-    smoothPositionState: State<Long>?,
+    isDuet: Boolean,
+    distanceFromAnchor: Int,
+    hasBackgroundBelow: Boolean,
+    smoothPositionState: State<Long>,
     fontSize: TextUnit,
     lineHeight: TextUnit,
     onClick: () -> Unit,
 ) {
+    // Per-line boolean: only recomposes when THIS line starts/stops being sung (not every frame).
+    val isActive by remember(line, isSynced) {
+        derivedStateOf { isSynced && line.isActiveAt(smoothPositionState.value) }
+    }
+    val isBackground = line.isBackground
     val targetAlpha = when {
         !isSynced -> 0.86f
         isActive -> 1.0f
-        distanceFromActive == 0 -> 0.42f
-        distanceFromActive == 1 -> 0.36f
-        distanceFromActive == 2 -> 0.24f
-        distanceFromActive == 3 -> 0.16f
+        distanceFromAnchor == 0 -> 0.42f
+        distanceFromAnchor == 1 -> 0.36f
+        distanceFromAnchor == 2 -> 0.24f
+        distanceFromAnchor == 3 -> 0.16f
         else -> 0.11f
-    }
+    } * (if (isBackground && !isActive) 0.8f else 1f)
 
     val animatedAlpha by animateFloatAsState(
         targetValue = targetAlpha,
         animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
         label = "lyric_alpha",
     )
+
+    val isEnd = line.alignment == LyricAlignment.End
+    val textAlign = if (isEnd) TextAlign.End else TextAlign.Start
+    val lineFontSize = if (isBackground) fontSize * 0.68f else fontSize
+    val lineLineHeight = if (isBackground) lineHeight * 0.68f else lineHeight
+
+    val topPad = if (isBackground) 0.dp else if (line.isBreak) 12.dp else 6.dp
+    val bottomPad = if (hasBackgroundBelow) 2.dp else if (line.isBreak) 12.dp else 6.dp
+    // Rows are spaced by their own padding so a bg vocal can hug its lead line.
+    val extraGap = if (isBackground) 0.dp else 6.dp
 
     Box(
         modifier = Modifier
@@ -669,15 +695,13 @@ private fun LyricLineRow(
                 indication = null,
                 onClick = onClick,
             )
-            .padding(horizontal = 26.dp, vertical = if (line.isBreak) 12.dp else 6.dp),
+            .padding(start = 26.dp, end = 26.dp, top = topPad + extraGap, bottom = bottomPad + extraGap),
+        contentAlignment = if (isEnd) Alignment.CenterEnd else Alignment.CenterStart,
     ) {
         if (line.isBreak) {
-            val posMs = smoothPositionState?.value ?: 0L
-            val progress = if (isActive && nextLineTimeMs != null && nextLineTimeMs > line.timeMs) {
-                ((posMs - line.timeMs).toFloat() / (nextLineTimeMs - line.timeMs).toFloat()).coerceIn(0f, 1f)
-            } else {
-                0f
-            }
+            val posMs = if (isActive) smoothPositionState.value else 0L
+            val span = (line.endMs - line.timeMs).coerceAtLeast(1L)
+            val progress = if (isActive) ((posMs - line.timeMs).toFloat() / span).coerceIn(0f, 1f) else 0f
             InstrumentalDots(
                 isActive = isActive,
                 progress = progress,
@@ -686,52 +710,303 @@ private fun LyricLineRow(
                     .padding(vertical = 4.dp)
                     .graphicsLayer { alpha = if (isActive) 1f else animatedAlpha },
             )
-        } else if (isActive && smoothPositionState != null && line.words.isNotEmpty()) {
-            // ONLY the single active word-synced line reads the 60fps interpolated clock
-            val posMs = smoothPositionState.value
-            val styledLine = buildAnnotatedString {
-                line.words.forEachIndexed { idx, word ->
-                    val wordAlpha = when {
-                        posMs >= word.endMs -> 1.0f
-                        posMs < word.startMs -> 0.40f
-                        else -> {
-                            val dur = (word.endMs - word.startMs).coerceAtLeast(1L)
-                            val p = ((posMs - word.startMs).toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                            val eased = 1f - (1f - p) * (1f - p)
-                            0.42f + 0.58f * eased
-                        }
-                    }
-                    withStyle(SpanStyle(color = Color.White.copy(alpha = wordAlpha))) {
-                        append(word.text)
-                    }
-                    if (idx < line.words.lastIndex) append(word.separatorAfter)
+        } else {
+            // Duet lines keep a gutter on the opposite side so the two singers read as a conversation.
+            Box(modifier = Modifier.fillMaxWidth(if (isDuet) 0.88f else 1f)) {
+                if (isActive && line.words.isNotEmpty()) {
+                    GradientWipeLyricText(
+                        line = line,
+                        positionState = smoothPositionState,
+                        fontSize = lineFontSize,
+                        lineHeight = lineLineHeight,
+                        textAlign = textAlign,
+                        dimAlpha = if (isBackground) 0.26f else 0.34f,
+                    )
+                } else {
+                    Text(
+                        text = line.text,
+                        fontFamily = AppleMusicLyricsFontFamily,
+                        fontWeight = FontWeight.Black,
+                        fontSize = lineFontSize,
+                        lineHeight = lineLineHeight,
+                        letterSpacing = (-0.5).sp,
+                        textAlign = textAlign,
+                        color = Color.White,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .graphicsLayer {
+                                // Pure GPU alpha transition (zero scaled-glyph re-rasterizing on Mali-G71)
+                                alpha = animatedAlpha
+                            },
+                    )
                 }
             }
-            Text(
-                text = styledLine,
-                fontFamily = AppleMusicLyricsFontFamily,
-                fontWeight = FontWeight.Black,
-                fontSize = fontSize,
-                lineHeight = lineHeight,
-                letterSpacing = (-0.5).sp,
-            )
-        } else {
-            Text(
-                text = line.text,
-                fontFamily = AppleMusicLyricsFontFamily,
-                fontWeight = FontWeight.Black,
-                fontSize = fontSize,
-                lineHeight = lineHeight,
-                letterSpacing = (-0.5).sp,
-                color = Color.White,
-                modifier = Modifier.graphicsLayer {
-                    // Pure GPU alpha transition (zero scaled-glyph re-rasterizing on Mali-G71)
-                    alpha = animatedAlpha
-                },
-            )
         }
     }
 }
+
+/**
+ * Apple Music–style syllable wipe + glow.
+ *
+ * Wipe: a single soft-edged front sweeps left→right through the syllables of each wrapped row.
+ *  - The front NEVER retreats (running max), so adjacent syllables / pauses never flicker or un-light.
+ *  - A finished syllable is lit to its very last pixel (the old centered feather left it ~50% dim
+ *    during every pause and popped to 100% only when the whole row ended).
+ *  - Row clips are exact: the old ±4px padding lit the top of the NEXT row's glyphs early.
+ *
+ * Glow: the syllable being sung gets a soft white halo that swells and fades over its duration
+ * (stronger / wider for long held notes, like Apple's emphasised words).
+ *
+ * All timing is read inside the draw phase → zero recompositions while the clock ticks.
+ */
+@Composable
+private fun GradientWipeLyricText(
+    line: LyricLine,
+    positionState: State<Long>,
+    fontSize: TextUnit,
+    lineHeight: TextUnit,
+    textAlign: TextAlign,
+    dimAlpha: Float,
+) {
+    val density = LocalDensity.current
+    val maxFeatherPx = remember(density) { with(density) { 14.dp.toPx() } }
+    val minFeatherPx = remember(density) { with(density) { 3.dp.toPx() } }
+    val maxGlowPx = remember(density) { with(density) { 15.dp.toPx() } }
+    val dimColor = remember(dimAlpha) { Color.White.copy(alpha = dimAlpha) }
+    val litColor = Color.White
+    // NOTE: must be transparent WHITE, not Color.Transparent (transparent black) — interpolating
+    // white→(0,0,0,0) paints a grey fringe at the leading edge.
+    val litClear = remember { Color.White.copy(alpha = 0f) }
+
+    // Synchronous single-object cache keyed by `line` so `onTextLayout` populates the
+    // per-row syllable boxes BEFORE the first draw pass.
+    val cache = remember(line) { WipeLayoutCache() }
+    val textMeasurer = rememberTextMeasurer()
+    val glowStyle = remember(fontSize, lineHeight) {
+        TextStyle(
+            fontFamily = AppleMusicLyricsFontFamily,
+            fontWeight = FontWeight.Black,
+            fontSize = fontSize,
+            lineHeight = lineHeight,
+            letterSpacing = (-0.5).sp,
+        )
+    }
+
+    Text(
+        text = line.text,
+        fontFamily = AppleMusicLyricsFontFamily,
+        fontWeight = FontWeight.Black,
+        fontSize = fontSize,
+        lineHeight = lineHeight,
+        letterSpacing = (-0.5).sp,
+        textAlign = textAlign,
+        color = dimColor,
+        onTextLayout = { layout ->
+            if (cache.layout !== layout) {
+                cache.layout = layout
+                cache.rows = computeRowSegments(line, layout)
+            }
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .drawWithContent {
+                // 1. Base dim text across all wrapped rows (guaranteed visible)
+                drawContent()
+
+                val layout = cache.layout ?: return@drawWithContent
+                val rows = cache.rows
+                if (rows.isEmpty() || layout.layoutInput.text.text != line.text) return@drawWithContent
+                val posMs = positionState.value
+
+                for (row in rows) {
+                    val segs = row.segments
+                    if (segs.isEmpty() || posMs < segs.first().startMs) continue
+
+                    var glowSeg: RowSpanSegment? = null
+                    var glowProgress = 0f
+                    var frontX = 0f
+                    var fadeW = minFeatherPx
+
+                    clipRect(left = 0f, top = row.top, right = size.width, bottom = row.bottom) {
+                        if (posMs >= segs.last().endMs) {
+                            drawText(textLayoutResult = layout, color = litColor)
+                            return@clipRect
+                        }
+
+                        // ---- wipe front: running max of every started syllable's leading edge ----
+                        var front = segs.first().leftX
+                        var fade = minFeatherPx
+                        for (seg in segs) {
+                            if (posMs < seg.startMs) break
+                            val w = (seg.rightX - seg.leftX).coerceAtLeast(1f)
+                            val f = (w * 0.45f).coerceIn(minFeatherPx, maxFeatherPx)
+                            val p = if (posMs >= seg.endMs) {
+                                1f
+                            } else {
+                                ((posMs - seg.startMs).toFloat() / (seg.endMs - seg.startMs).toFloat()).coerceIn(0f, 1f)
+                            }
+                            // p=0: nothing of this syllable lit. p=1: lit to its last pixel, fade beyond it.
+                            val edge = seg.leftX + p * (w + f)
+                            if (edge >= front) {
+                                front = edge
+                                fade = f
+                            }
+                            if (p < 1f) {
+                                glowSeg = seg
+                                glowProgress = p
+                                break
+                            }
+                        }
+                        frontX = front
+                        fadeW = fade
+
+                        val brush = Brush.horizontalGradient(
+                            colors = listOf(litColor, litClear),
+                            startX = front - fade,
+                            endX = front,
+                            tileMode = TileMode.Clamp,
+                        )
+                        // alpha = 1f so Compose doesn't multiply the brush by the base Text's dim alpha.
+                        drawText(textLayoutResult = layout, brush = brush, alpha = 1f)
+                    }
+
+                    // ---- glow on the syllable being sung (outside the row clip so the halo is never cut) ----
+                    val seg = glowSeg
+                    if (seg != null && GLOW_ENABLED) {
+                        val durMs = (seg.endMs - seg.startMs).coerceAtLeast(1L)
+                        // swell in, peak mid-syllable, fade out
+                        val envelope = sin(Math.PI.toFloat() * glowProgress).coerceIn(0f, 1f)
+                        // long held notes glow wider & brighter (Apple "emphasis": syllables >= ~1s)
+                        val hold = (durMs / 1000f).coerceIn(0.35f, 1.4f) / 1.4f
+                        val radius = maxGlowPx * (0.4f + 0.6f * hold) * envelope
+                        val glowAlpha = (0.25f + 0.30f * hold) * envelope
+                        if (radius > 0.5f && glowAlpha > 0.02f) {
+                            val glyphs = seg.glowLayout ?: textMeasurer.measure(
+                                text = seg.text,
+                                style = glowStyle,
+                                softWrap = false,
+                                maxLines = 1,
+                            ).also { seg.glowLayout = it }
+                            // brush coordinates are relative to the translated origin
+                            val glowBrush = Brush.horizontalGradient(
+                                colors = listOf(litColor, litClear),
+                                startX = frontX - fadeW - seg.leftX,
+                                endX = frontX - seg.leftX,
+                                tileMode = TileMode.Clamp,
+                            )
+                            drawText(
+                                textLayoutResult = glyphs,
+                                brush = glowBrush,
+                                topLeft = Offset(seg.leftX, row.top),
+                                alpha = 1f,
+                                shadow = Shadow(
+                                    color = Color.White.copy(alpha = glowAlpha.coerceIn(0f, 1f)),
+                                    offset = Offset.Zero,
+                                    blurRadius = radius,
+                                ),
+                            )
+                        }
+                    }
+                }
+            },
+    )
+}
+
+/** Flip to `false` if the blurred text shadow is too heavy on a low-end GPU. */
+private const val GLOW_ENABLED = true
+
+private data class SpanCharRange(
+    val startChar: Int,
+    val endChar: Int,
+    val startMs: Long,
+    val endMs: Long,
+)
+
+private class RowSpanSegment(
+    val leftX: Float,
+    val rightX: Float,
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+    /** The syllable measured on its own (lazily), so its halo can be drawn without its neighbours'. */
+    var glowLayout: TextLayoutResult? = null,
+)
+
+private class WipeLayoutCache(
+    var layout: TextLayoutResult? = null,
+    var rows: List<VisualRowTiming> = emptyList(),
+)
+
+/**
+ * Maps every syllable to pixel boxes per visual (wrapped) row.
+ * Relies on the parser invariant `line.text == Σ(word.text + separatorAfter)`.
+ */
+private fun computeRowSegments(
+    line: LyricLine,
+    layout: TextLayoutResult,
+): List<VisualRowTiming> {
+    if (line.words.isEmpty() || layout.lineCount <= 0) return emptyList()
+
+    val charRanges = ArrayList<SpanCharRange>(line.words.size)
+    var cursor = 0
+    line.words.forEachIndexed { idx, w ->
+        val start = cursor
+        val end = start + w.text.length
+        charRanges += SpanCharRange(
+            startChar = start,
+            endChar = end,
+            startMs = w.startMs,
+            endMs = w.endMs.coerceAtLeast(w.startMs + 20L),
+        )
+        cursor = end + if (idx < line.words.lastIndex) w.separatorAfter.length else 0
+    }
+
+    val textLen = layout.layoutInput.text.length
+    return (0 until layout.lineCount).map { row ->
+        val lineStart = layout.getLineStart(row)
+        val lineEnd = layout.getLineEnd(row, visibleEnd = true).coerceAtMost(textLen)
+        val lineTop = layout.getLineTop(row)
+        val lineBottom = layout.getLineBottom(row)
+        val segments = ArrayList<RowSpanSegment>()
+
+        charRanges.forEach { sr ->
+            val segStart = maxOf(sr.startChar, lineStart)
+            val segEnd = minOf(sr.endChar, lineEnd)
+            if (segStart < segEnd && segStart < textLen) {
+                val lastChar = (segEnd - 1).coerceIn(segStart, textLen - 1)
+                val leftBox = layout.getBoundingBox(segStart)
+                val rightBox = layout.getBoundingBox(lastChar)
+                val leftX = minOf(leftBox.left, rightBox.left)
+                val rightX = maxOf(leftBox.right, rightBox.right).coerceAtLeast(leftX + 1f)
+
+                // A syllable wrapped across two rows: split its time proportionally by characters.
+                val origLen = (sr.endChar - sr.startChar).coerceAtLeast(1)
+                val dur = (sr.endMs - sr.startMs).coerceAtLeast(20L)
+                val subStartMs = sr.startMs + (dur * (segStart - sr.startChar)) / origLen
+                val subEndMs = sr.startMs + (dur * (segEnd - sr.startChar)) / origLen
+
+                segments += RowSpanSegment(
+                    leftX = leftX,
+                    rightX = rightX,
+                    startMs = subStartMs,
+                    endMs = subEndMs.coerceAtLeast(subStartMs + 16L),
+                    text = layout.layoutInput.text.text.substring(segStart, segEnd),
+                )
+            }
+        }
+        VisualRowTiming(
+            top = lineTop,
+            bottom = lineBottom,
+            segments = segments,
+        )
+    }
+}
+
+private data class VisualRowTiming(
+    val top: Float,
+    val bottom: Float,
+    val segments: List<RowSpanSegment>,
+)
 
 /**
  * Apple Music–style sequential 3-dot countdown indicator for intro/instrumental breaks:
