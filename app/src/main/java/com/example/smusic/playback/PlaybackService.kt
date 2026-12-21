@@ -12,7 +12,9 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -76,7 +78,13 @@ class PlaybackService : MediaSessionService() {
         allowExternalDevices = prefs.getBoolean("allow_external_devices", true)
         controlFromLockScreen = prefs.getBoolean("control_from_lock_screen", true)
 
-        val player = ExoPlayer.Builder(this)
+        // Use NextRenderersFactory (FFmpeg extension fallback) so codecs Android 11 lacks
+        // natively — such as Apple Lossless (ALAC) inside .m4a — play smoothly via software decoding
+        // while keeping hardware decoders for MP3/AAC/etc.
+        val renderersFactory = NextRenderersFactory(this)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+
+        val player = ExoPlayer.Builder(this, renderersFactory)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .setSkipSilenceEnabled(initialSkipSilence)
